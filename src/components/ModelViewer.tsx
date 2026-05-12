@@ -1069,21 +1069,79 @@ function ModelRenderer({ url, filename, onLoaded, selectedColor, detectedColorsR
           if (!edgeDirCount.has(`${k2}|${k1}`)) bEdges.push(edgeDirToData.get(ek)!);
         });
 
-        if (bEdges.length > 0) {
-          const bCentroid = new THREE.Vector3();
-          let avgU = 0, avgV = 0;
-          bEdges.forEach(e => {
-            bCentroid.x += e.a[0] + e.b[0]; bCentroid.y += e.a[1] + e.b[1]; bCentroid.z += e.a[2] + e.b[2];
-            avgU += e.au + e.bu; avgV += e.av + e.bv;
-          });
-          bCentroid.divideScalar(bEdges.length * 2);
-          avgU /= (bEdges.length * 2); avgV /= (bEdges.length * 2);
+        // 2. Identify and cap individual boundary holes (connected components of boundary edges)
+        const bVertexToEdges = new Map<string, number[]>();
+        bEdges.forEach((e, idx) => {
+          const kA = vtxKey(e.a[0], e.a[1], e.a[2]);
+          const kB = vtxKey(e.b[0], e.b[1], e.b[2]);
+          if (!bVertexToEdges.has(kA)) bVertexToEdges.set(kA, []);
+          if (!bVertexToEdges.has(kB)) bVertexToEdges.set(kB, []);
+          bVertexToEdges.get(kA)!.push(idx);
+          bVertexToEdges.get(kB)!.push(idx);
+        });
 
-          bEdges.forEach(e => {
-            pos.push(bCentroid.x, bCentroid.y, bCentroid.z, e.b[0], e.b[1], e.b[2], e.a[0], e.a[1], e.a[2]);
-            nrm.push(0, 0, 0, 0, 0, 0, 0, 0, 0); 
-            uv.push(avgU, avgV, e.bu, e.bv, e.au, e.av);
-          });
+        const edgeVisited = new Set<number>();
+        for (let i = 0; i < bEdges.length; i++) {
+          if (edgeVisited.has(i)) continue;
+
+          // Find all edges connected in this specific hole
+          const holeEdges: number[] = [];
+          const stack = [i];
+          edgeVisited.add(i);
+
+          while (stack.length > 0) {
+            const currIdx = stack.pop()!;
+            holeEdges.push(currIdx);
+            const e = bEdges[currIdx];
+            const vKeys = [vtxKey(e.a[0], e.a[1], e.a[2]), vtxKey(e.b[0], e.b[1], e.b[2])];
+            
+            vKeys.forEach(vk => {
+              const neighbors = bVertexToEdges.get(vk);
+              if (neighbors) {
+                neighbors.forEach(nIdx => {
+                  if (!edgeVisited.has(nIdx)) {
+                    edgeVisited.add(nIdx);
+                    stack.push(nIdx);
+                  }
+                });
+              }
+            });
+          }
+
+          if (holeEdges.length > 0) {
+            // Cap this hole with a local centroid
+            const lCentroid = new THREE.Vector3();
+            let lAvgU = 0, lAvgV = 0;
+            const uniqueVtx = new Set<string>();
+            
+            holeEdges.forEach(idx => {
+              const e = bEdges[idx];
+              const ka = vtxKey(e.a[0], e.a[1], e.a[2]);
+              const kb = vtxKey(e.b[0], e.b[1], e.b[2]);
+              if (!uniqueVtx.has(ka)) {
+                lCentroid.x += e.a[0]; lCentroid.y += e.a[1]; lCentroid.z += e.a[2];
+                lAvgU += e.au; lAvgV += e.av;
+                uniqueVtx.add(ka);
+              }
+              if (!uniqueVtx.has(kb)) {
+                lCentroid.x += e.b[0]; lCentroid.y += e.b[1]; lCentroid.z += e.b[2];
+                lAvgU += e.bu; lAvgV += e.bv;
+                uniqueVtx.add(kb);
+              }
+            });
+            lCentroid.divideScalar(uniqueVtx.size);
+            lAvgU /= uniqueVtx.size; lAvgV /= uniqueVtx.size;
+
+            holeEdges.forEach(idx => {
+              const e = bEdges[idx];
+              // Cap triangle: Centroid -> B -> A
+              pos.push(lCentroid.x, lCentroid.y, lCentroid.z);
+              pos.push(e.b[0], e.b[1], e.b[2]);
+              pos.push(e.a[0], e.a[1], e.a[2]);
+              nrm.push(0, 0, 0, 0, 0, 0, 0, 0, 0); 
+              uv.push(lAvgU, lAvgV, e.bu, e.bv, e.au, e.av);
+            });
+          }
         }
         
         const newGeo = new THREE.BufferGeometry();
