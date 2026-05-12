@@ -1,7 +1,6 @@
 import React, { Suspense, useEffect, useState, useCallback } from 'react';
 import { Canvas } from '@react-three/fiber';
 import { OrbitControls, Environment, TransformControls } from '@react-three/drei';
-import { useThree } from '@react-three/fiber';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
@@ -136,13 +135,12 @@ const colorToRgb = (color: THREE.Color) => {
   return `rgb(${r}, ${g}, ${b})`;
 };
 
-function ModelRenderer({ url, filename, onLoaded, selectedColor, detectedColorsRef, isFlattened, isDenoised, isExploded, onModelUpdated }: { url: string; filename: string; onLoaded: (obj: THREE.Object3D) => void; selectedColor?: string | null; detectedColorsRef?: React.MutableRefObject<any[]>; isFlattened?: boolean; isDenoised?: boolean; isExploded?: boolean; onModelUpdated?: () => void }) {
+function ModelRenderer({ url, filename, onLoaded, selectedColor, detectedColorsRef, isFlattened, isDenoised, isExploded, moveToolEnabled, onModelUpdated }: { url: string; filename: string; onLoaded: (obj: THREE.Object3D) => void; selectedColor?: string | null; detectedColorsRef?: React.MutableRefObject<any[]>; isFlattened?: boolean; isDenoised?: boolean; isExploded?: boolean; moveToolEnabled?: boolean; onModelUpdated?: () => void }) {
   const [model, setModel] = useState<THREE.Object3D | null>(null);
   const [error, setError] = useState<Error | null>(null);
   const [boundingBox, setBoundingBox] = useState<THREE.Box3 | null>(null);
   const [explodedParts, setExplodedParts] = useState<THREE.Object3D[]>([]);
-  const [selectedPartIndex, setSelectedPartIndex] = useState<number | null>(null);
-  const { scene } = useThree();
+  const [selectedPart, setSelectedPart] = useState<THREE.Object3D | null>(null);
 
   useEffect(() => {
     let loader: any;
@@ -614,6 +612,12 @@ function ModelRenderer({ url, filename, onLoaded, selectedColor, detectedColorsR
   }, [model, selectedColor, isFlattened, isDenoised, findClosestColor, applyModeFilter, onModelUpdated]);
 
 
+  useEffect(() => {
+    if (!moveToolEnabled || !isExploded) {
+      setSelectedPart(null);
+    }
+  }, [moveToolEnabled, isExploded]);
+
   // === ADAPTIVE KNIFE CUT: RECURSIVE FACE SPLITTING ===
   useEffect(() => {
     if (!model) return;
@@ -679,6 +683,25 @@ function ModelRenderer({ url, filename, onLoaded, selectedColor, detectedColorsR
       u: (a.u + b.u) / 2, v: (a.v + b.v) / 2,
     });
     
+    const lerpV = (a: V, b: V, t: number): V => ({
+      x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t,
+      nx: a.nx + (b.nx - a.nx) * t, ny: a.ny + (b.ny - a.ny) * t, nz: a.nz + (b.nz - a.nz) * t,
+      u: a.u + (b.u - a.u) * t, v: a.v + (b.v - a.v) * t,
+    });
+    
+    // Binary search to find exact color transition point on an edge (12 iterations → 1/4096 precision)
+    const findEdgeSplit = (va: V, vb: V, colorA: number): number => {
+      let lo = 0, hi = 1;
+      for (let i = 0; i < 12; i++) {
+        const m = (lo + hi) / 2;
+        const mu = va.u + (vb.u - va.u) * m;
+        const mv = va.v + (vb.v - va.v) * m;
+        if (sampleColorIdx(mu, mv) === colorA) lo = m;
+        else hi = m;
+      }
+      return (lo + hi) / 2;
+    };
+    
     // Color buckets
     const buckets: { positions: number[]; normals: number[]; uvs: number[] }[] = colors.map(() => ({
       positions: [], normals: [], uvs: [],
@@ -691,15 +714,98 @@ function ModelRenderer({ url, filename, onLoaded, selectedColor, detectedColorsR
       bk.uvs.push(a.u, a.v, b.u, b.v, c.u, c.v);
     };
     
-    const MAX_DEPTH = 6; // max 4^6 = 4096 sub-triangles per face
+    const MAX_DEPTH = 6;
     let totalOrigFaces = 0;
     let totalSubTris = 0;
     let splitFaces = 0;
+    let precisionSplits = 0;
+    
+    // === PRECISION EDGE SPLIT at leaf level ===
+    // Binary search each edge for exact transition → smooth boundary instead of staircase
+    const precisionSplit = (a: V, b: V, c: V, cA: number, cB: number, cC: number) => {
+      const abDiff = cA !== cB;
+      const bcDiff = cB !== cC;
+      const caDiff = cC !== cA;
+      const numDiffs = (abDiff ? 1 : 0) + (bcDiff ? 1 : 0) + (caDiff ? 1 : 0);
+      precisionSplits++;
+      
+      if (numDiffs === 0) {
+        pushToBucket(cA, a, b, c);
+        totalSubTris++;
+        return;
+      }
+      
+      if (numDiffs === 2) {
+        // One vertex is "odd" — find it and split both edges touching it
+        let odd: V, e1: V, e2: V, cOdd: number, cOther: number;
+        if (cA !== cB && cA !== cC) {
+          odd = a; e1 = b; e2 = c; cOdd = cA; cOther = cB;
+        } else if (cB !== cA && cB !== cC) {
+          odd = b; e1 = c; e2 = a; cOdd = cB; cOther = cC;
+        } else {
+          odd = c; e1 = a; e2 = b; cOdd = cC; cOther = cA;
+        }
+        const p1 = lerpV(odd, e1, findEdgeSplit(odd, e1, cOdd));
+        const p2 = lerpV(odd, e2, findEdgeSplit(odd, e2, cOdd));
+        pushToBucket(cOdd, odd, p1, p2);
+        pushToBucket(cOther, p1, e1, e2);
+        pushToBucket(cOther, p1, e2, p2);
+        totalSubTris += 3;
+        return;
+      }
+      
+      if (numDiffs === 3) {
+        // All 3 vertices are different colors → split all 3 edges
+        const pAB = lerpV(a, b, findEdgeSplit(a, b, cA));
+        const pBC = lerpV(b, c, findEdgeSplit(b, c, cB));
+        const pCA = lerpV(c, a, findEdgeSplit(c, a, cC));
+        pushToBucket(cA, a, pAB, pCA);
+        pushToBucket(cB, pAB, b, pBC);
+        pushToBucket(cC, pCA, pBC, c);
+        const cenU = (a.u + b.u + c.u) / 3, cenV = (a.v + b.v + c.v) / 3;
+        pushToBucket(sampleColorIdx(cenU, cenV), pAB, pBC, pCA);
+        totalSubTris += 4;
+        return;
+      }
+      
+      // numDiffs === 1: one edge crosses boundary
+      if (abDiff) {
+        if (cA === cC) {
+          const p = lerpV(a, b, findEdgeSplit(a, b, cA));
+          pushToBucket(cA, a, p, c);
+          pushToBucket(cB, p, b, c);
+        } else {
+          const p = lerpV(b, a, findEdgeSplit(b, a, cB));
+          pushToBucket(cB, b, c, p);
+          pushToBucket(cA, p, c, a);
+        }
+      } else if (bcDiff) {
+        if (cB === cA) {
+          const p = lerpV(b, c, findEdgeSplit(b, c, cB));
+          pushToBucket(cB, a, b, p);
+          pushToBucket(cC, a, p, c);
+        } else {
+          const p = lerpV(c, b, findEdgeSplit(c, b, cC));
+          pushToBucket(cC, c, a, p);
+          pushToBucket(cB, p, a, b);
+        }
+      } else {
+        if (cC === cB) {
+          const p = lerpV(c, a, findEdgeSplit(c, a, cC));
+          pushToBucket(cC, b, c, p);
+          pushToBucket(cA, p, a, b);
+        } else {
+          const p = lerpV(a, c, findEdgeSplit(a, c, cA));
+          pushToBucket(cA, a, b, p);
+          pushToBucket(cC, p, b, c);
+        }
+      }
+      totalSubTris += 2;
+    };
     
     // === RECURSIVE ADAPTIVE SUBDIVISION ===
-    // Only subdivides faces that contain multiple colors
+    // Subdivides multi-color faces, then precision-splits at leaf level
     const processFace = (a: V, b: V, c: V, depth: number) => {
-      // Sample at vertices
       const cA = sampleColorIdx(a.u, a.v);
       const cB = sampleColorIdx(b.u, b.v);
       const cC = sampleColorIdx(c.u, c.v);
@@ -716,17 +822,22 @@ function ModelRenderer({ url, filename, onLoaded, selectedColor, detectedColorsR
       const cenU = (a.u + b.u + c.u) / 3, cenV = (a.v + b.v + c.v) / 3;
       const cCenter = sampleColorIdx(cenU, cenV);
       
-      // Check if ALL 7 samples are the same color
+      // ALL 7 samples same color → uniform, no split needed
       const allSame = cA === cB && cB === cC && cC === cMAB && cMAB === cMBC && cMBC === cMCA && cMCA === cCenter;
       
-      if (allSame || depth >= MAX_DEPTH) {
-        // Uniform face (or max depth) → assign to the centroid's color
+      if (allSame) {
         pushToBucket(cCenter, a, b, c);
         totalSubTris++;
         return;
       }
       
-      // Multi-color face → subdivide into 4
+      if (depth >= MAX_DEPTH) {
+        // Max depth reached with mixed colors → precision edge split for smooth boundary
+        precisionSplit(a, b, c, cA, cB, cC);
+        return;
+      }
+      
+      // Multi-color face → subdivide into 4 and recurse
       if (depth === 0) splitFaces++;
       const mAB = mid(a, b);
       const mBC = mid(b, c);
@@ -809,246 +920,217 @@ function ModelRenderer({ url, filename, onLoaded, selectedColor, detectedColorsR
       }
     });
     
-    console.log(`[Knife] ${totalOrigFaces} faces → ${splitFaces} needed cutting → ${totalSubTris} final triangles`);
-    
-    // === COLLECT ORIGINAL MESH BOUNDARY VERTICES ===
-    const qv2 = (v: number) => Math.round(v * 100);
-    const vtxKey2 = (x: number, y: number, z: number) => `${qv2(x)},${qv2(y)},${qv2(z)}`;
-    const originalBoundaryEdges: {p1: THREE.Vector3, p2: THREE.Vector3, l2: number}[] = [];
-    
-    model.traverse((child: any) => {
-      if (!child.isMesh || !child.geometry) return;
-      const posAttr = child.geometry.attributes.position;
-      const indexAttr = child.geometry.index;
-      if (!posAttr) return;
-      const wm = child.matrixWorld;
-      const edgeFaceCount = new Map<string, number>();
-      const edgeVertPositions = new Map<string, [THREE.Vector3, THREE.Vector3]>();
-      const fc2 = indexAttr ? indexAttr.count / 3 : posAttr.count / 3;
-      
-      for (let fi = 0; fi < fc2; fi++) {
-        const vs: THREE.Vector3[] = [];
-        for (let vi = 0; vi < 3; vi++) {
-          const id = indexAttr ? indexAttr.getX(fi * 3 + vi) : fi * 3 + vi;
-          vs.push(new THREE.Vector3(posAttr.getX(id), posAttr.getY(id), posAttr.getZ(id)).applyMatrix4(wm));
+    console.log(`[Knife] ${totalOrigFaces} faces → ${splitFaces} needed cutting → ${totalSubTris} final tris (${precisionSplits} precision edge-splits)`);
+    // === CREATE FILTERED TEXTURES per color (eliminates color bleeding at boundaries) ===
+    const filteredTextures: THREE.CanvasTexture[] = [];
+    if (texData && sharedTexture) {
+      for (let ci = 0; ci < colors.length; ci++) {
+        const canvas = document.createElement('canvas');
+        canvas.width = texW; canvas.height = texH;
+        const ctx = canvas.getContext('2d')!;
+        ctx.drawImage(sharedTexture.image, 0, 0, texW, texH);
+        const imgData = ctx.getImageData(0, 0, texW, texH);
+        const data = imgData.data;
+        const target = colors[ci].colorObj;
+        
+        for (let i = 0; i < data.length; i += 4) {
+          if (data[i + 3] < 128) continue; // skip transparent
+          const r = data[i] / 255, g = data[i + 1] / 255, b = data[i + 2] / 255;
+          // Find closest detected color for this pixel
+          let minDist = Infinity, bestIdx = 0;
+          for (let j = 0; j < colors.length; j++) {
+            const fc = colors[j];
+            const dist = (r - fc.colorObj.r) ** 2 + (g - fc.colorObj.g) ** 2 + (b - fc.colorObj.b) ** 2;
+            if (dist < minDist) { minDist = dist; bestIdx = j; }
+          }
+          // If pixel doesn't belong to this color → replace with target color
+          if (bestIdx !== ci) {
+            data[i]     = Math.round(target.r * 255);
+            data[i + 1] = Math.round(target.g * 255);
+            data[i + 2] = Math.round(target.b * 255);
+          }
         }
-        for (let j = 0; j < 3; j++) {
-          const a = vs[j], b = vs[(j + 1) % 3];
-          const ka = vtxKey2(a.x, a.y, a.z), kb = vtxKey2(b.x, b.y, b.z);
-          const ek = ka < kb ? ka + '|' + kb : kb + '|' + ka;
-          edgeFaceCount.set(ek, (edgeFaceCount.get(ek) || 0) + 1);
-          if (!edgeVertPositions.has(ek)) edgeVertPositions.set(ek, [a.clone(), b.clone()]);
-        }
+        
+        ctx.putImageData(imgData, 0, 0);
+        const filtTex = new THREE.CanvasTexture(canvas);
+        filtTex.flipY = sharedTexture.flipY !== undefined ? sharedTexture.flipY : true;
+        filtTex.colorSpace = sharedTexture.colorSpace || 'srgb';
+        filteredTextures.push(filtTex);
       }
-      
-      edgeFaceCount.forEach((count, ek) => {
-        if (count === 1) {
-          const [a, b] = edgeVertPositions.get(ek)!;
-          originalBoundaryEdges.push({p1: a, p2: b, l2: a.distanceToSquared(b)});
-        }
-      });
-    });
+      console.log(`[Knife] Created ${filteredTextures.length} filtered textures (no bleed)`);
+    }
     
-    // === ROBUST CAPPING LOGIC ===
+    // === BUILD PARTS: connected component separation per color ===
+    // Same color but physically disconnected → separate parts
     const parts: THREE.Object3D[] = [];
+    let totalPieces = 0;
     
-    const distToSegmentSq = (px: number, py: number, pz: number, 
-                             vx: number, vy: number, vz: number, 
-                             wx: number, wy: number, wz: number): {d2: number, t: number} => {
-      const l2 = (wx-vx)**2 + (wy-vy)**2 + (wz-vz)**2;
-      if (l2 === 0) return {d2: (px-vx)**2 + (py-vy)**2 + (pz-vz)**2, t: 0};
-      let t = ((px-vx)*(wx-vx) + (py-vy)*(wy-vy) + (pz-vz)*(wz-vz)) / l2;
-      if (t < 0) t = 0; if (t > 1) t = 1;
-      const projX = vx + t*(wx-vx), projY = vy + t*(wy-vy), projZ = vz + t*(wz-vz);
-      return {d2: (px-projX)**2 + (py-projY)**2 + (pz-projZ)**2, t};
-    };
+    const quantize = (v: number) => Math.round(v * 10000);
+    const vtxKey = (x: number, y: number, z: number) => `${quantize(x)},${quantize(y)},${quantize(z)}`;
     
-    // 1. Build spatial hash for original boundary edges for fast lookup
-    const boundarySpatialHash = new Map<string, number[]>();
-    const bCellSize = 0.1; // adjust based on model scale if needed
-    const getBCell = (v: THREE.Vector3) => `${Math.round(v.x/bCellSize)},${Math.round(v.y/bCellSize)},${Math.round(v.z/bCellSize)}`;
-    
-    originalBoundaryEdges.forEach((edge, i) => {
-      const h1 = getBCell(edge.p1);
-      const h2 = getBCell(edge.p2);
-      if (!boundarySpatialHash.has(h1)) boundarySpatialHash.set(h1, []);
-      boundarySpatialHash.get(h1)!.push(i);
-      if (h1 !== h2) {
-        if (!boundarySpatialHash.has(h2)) boundarySpatialHash.set(h2, []);
-        boundarySpatialHash.get(h2)!.push(i);
-      }
-    });
-
     buckets.forEach((bucket, colorIdx) => {
       if (bucket.positions.length === 0) return;
       const fc = colors[colorIdx];
+      const triCount = bucket.positions.length / 9;
       
-      const bucketGeo = new THREE.BufferGeometry();
-      bucketGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(bucket.positions), 3));
-      if (bucket.normals.length > 0) bucketGeo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(bucket.normals), 3));
-      if (bucket.uvs.length > 0) bucketGeo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(bucket.uvs), 2));
+      // === Union-Find ===
+      const ufParent = new Int32Array(triCount);
+      const ufRank = new Uint8Array(triCount);
+      for (let i = 0; i < triCount; i++) ufParent[i] = i;
       
-      const mergedGeo = BufferGeometryUtils.mergeVertices(bucketGeo, 0.0001);
-      if (!mergedGeo.index) return;
+      const ufFind = (x: number): number => {
+        let curr = x;
+        while (ufParent[curr] !== curr) {
+          ufParent[curr] = ufParent[ufParent[curr]];
+          curr = ufParent[curr];
+        }
+        return curr;
+      };
       
-      // === ISLAND DETECTION (Connected Components) ===
-      const posAttr = mergedGeo.attributes.position;
-      const indices = mergedGeo.index.array;
-      const faceCount = indices.length / 3;
+      const ufUnion = (a: number, b: number) => {
+        let ra = ufFind(a), rb = ufFind(b);
+        if (ra === rb) return;
+        if (ufRank[ra] < ufRank[rb]) [ra, rb] = [rb, ra];
+        ufParent[rb] = ra;
+        if (ufRank[ra] === ufRank[rb]) ufRank[ra]++;
+      };
       
-      // Quantized vertex matching for robust connectivity
-      const q = (v: number) => Math.round(v * 1000);
-      const getVKey = (idx: number) => `${q(posAttr.getX(idx))},${q(posAttr.getY(idx))},${q(posAttr.getZ(idx))}`;
-      
-      const vKeyToFaces = new Map<string, number[]>();
-      for (let fi = 0; fi < faceCount; fi++) {
-        for (let vi = 0; vi < 3; vi++) {
-          const key = getVKey(indices[fi * 3 + vi]);
-          if (!vKeyToFaces.has(key)) vKeyToFaces.set(key, []);
-          vKeyToFaces.get(key)!.push(fi);
+      // Build vtx→tri map: triangles sharing any vertex are considered connected
+      const vtxToTris = new Map<string, number[]>();
+      for (let ti = 0; ti < triCount; ti++) {
+        const pi = ti * 9;
+        for (let v = 0; v < 3; v++) {
+          const vk = vtxKey(
+            bucket.positions[pi + v * 3],
+            bucket.positions[pi + v * 3 + 1],
+            bucket.positions[pi + v * 3 + 2]
+          );
+          if (!vtxToTris.has(vk)) vtxToTris.set(vk, []);
+          vtxToTris.get(vk)!.push(ti);
         }
       }
       
-      const faceVisited = new Uint8Array(faceCount);
-      const islands: number[][] = []; 
+      // Union triangles that share a vertex
+      vtxToTris.forEach(tris => {
+        for (let i = 1; i < tris.length; i++) ufUnion(tris[0], tris[i]);
+      });
       
-      for (let fi = 0; fi < faceCount; fi++) {
-        if (faceVisited[fi]) continue;
-        
-        const island: number[] = [];
-        const queue = [fi];
-        faceVisited[fi] = 1;
-        
-        while (queue.length > 0) {
-          const currFi = queue.shift()!;
-          island.push(currFi);
-          
-          for (let vi = 0; vi < 3; vi++) {
-            const key = getVKey(indices[currFi * 3 + vi]);
-            const neighbors = vKeyToFaces.get(key) || [];
-            for (const nFi of neighbors) {
-              if (!faceVisited[nFi]) {
-                faceVisited[nFi] = 1;
-                queue.push(nFi);
-              }
-            }
-          }
-        }
-        islands.push(island);
+      // Group triangles by component root
+      const components = new Map<number, number[]>();
+      for (let ti = 0; ti < triCount; ti++) {
+        const root = ufFind(ti);
+        if (!components.has(root)) components.set(root, []);
+        components.get(root)!.push(ti);
       }
       
-      console.log(`[Islands] Color ${colorIdx} has ${islands.length} separate parts`);
+      console.log(`[Knife] Color ${colorIdx} (${fc.hex}): found ${components.size} separate pieces`);
+      
+      // Create one mesh per connected component
+      components.forEach((triIndices, root) => {
+        const pos: number[] = [];
+        const nrm: number[] = [];
+        const uv: number[] = [];
+        
+        for (const ti of triIndices) {
+          const pi = ti * 9, ui = ti * 6;
+          for (let j = 0; j < 9; j++) pos.push(bucket.positions[pi + j]);
+          for (let j = 0; j < 9; j++) nrm.push(bucket.normals[pi + j]);
+          for (let j = 0; j < 6; j++) uv.push(bucket.uvs[ui + j]);
+        }
 
-      // Process each island as a separate part
-      islands.forEach((faceIndices) => {
-        // Create geometry for this island
-        const islandPos: number[] = [];
-        const islandNrm: number[] = [];
-        const islandUv: number[] = [];
-        
-        const posAttrRaw = mergedGeo.attributes.position;
-        const nrmAttrRaw = mergedGeo.attributes.normal;
-        const uvAttrRaw = mergedGeo.attributes.uv;
-        
-        faceIndices.forEach(fi => {
-          for (let vi = 0; vi < 3; vi++) {
-            const vIdx = indices[fi * 3 + vi];
-            islandPos.push(posAttrRaw.getX(vIdx), posAttrRaw.getY(vIdx), posAttrRaw.getZ(vIdx));
-            if (nrmAttrRaw) islandNrm.push(nrmAttrRaw.getX(vIdx), nrmAttrRaw.getY(vIdx), nrmAttrRaw.getZ(vIdx));
-            if (uvAttrRaw) islandUv.push(uvAttrRaw.getX(vIdx), uvAttrRaw.getY(vIdx));
+        // --- HOLE FILLING (Capping) ---
+        const edgeDirCount = new Map<string, number>();
+        const edgeDirToData = new Map<string, { a: number[], b: number[], au: number, av: number, bu: number, bv: number }>();
+
+        for (const ti of triIndices) {
+          const pi = ti * 9, ui = ti * 6;
+          const v = [
+            [bucket.positions[pi], bucket.positions[pi+1], bucket.positions[pi+2]],
+            [bucket.positions[pi+3], bucket.positions[pi+4], bucket.positions[pi+5]],
+            [bucket.positions[pi+6], bucket.positions[pi+7], bucket.positions[pi+8]]
+          ];
+          const uvs = [
+            [bucket.uvs[ui], bucket.uvs[ui+1]],
+            [bucket.uvs[ui+2], bucket.uvs[ui+3]],
+            [bucket.uvs[ui+4], bucket.uvs[ui+5]]
+          ];
+          const k = v.map(p => vtxKey(p[0], p[1], p[2]));
+          for (let j = 0; j < 3; j++) {
+            const next = (j + 1) % 3;
+            const ek = `${k[j]}|${k[next]}`;
+            edgeDirCount.set(ek, (edgeDirCount.get(ek) || 0) + 1);
+            edgeDirToData.set(ek, { a: v[j], b: v[next], au: uvs[j][0], av: uvs[j][1], bu: uvs[next][0], bv: uvs[next][1] });
           }
+        }
+
+        const bEdges: { a: number[], b: number[], au: number, av: number, bu: number, bv: number }[] = [];
+        edgeDirCount.forEach((_, ek) => {
+          const [k1, k2] = ek.split('|');
+          if (!edgeDirCount.has(`${k2}|${k1}`)) bEdges.push(edgeDirToData.get(ek)!);
         });
-        
-        let finalGeo = new THREE.BufferGeometry();
-        finalGeo.setAttribute('position', new THREE.Float32BufferAttribute(islandPos, 3));
-        if (islandNrm.length > 0) finalGeo.setAttribute('normal', new THREE.Float32BufferAttribute(islandNrm, 3));
-        if (islandUv.length > 0) finalGeo.setAttribute('uv', new THREE.Float32BufferAttribute(islandUv, 2));
-        
-        finalGeo = BufferGeometryUtils.mergeVertices(finalGeo, 0.0001);
-        finalGeo.computeVertexNormals();
-        
-        if (finalGeo.index) {
-          const posAttr = finalGeo.attributes.position;
-          const idx = finalGeo.index;
-          const edgeCount = new Map<string, number>();
-          for (let i = 0; i < idx.count; i += 3) {
-            const v = [idx.getX(i), idx.getX(i+1), idx.getX(i+2)];
-            for (let j = 0; j < 3; j++) {
-              const a = v[j], b = v[(j+1)%3];
-              const k = Math.min(a,b) + "," + Math.max(a,b);
-              edgeCount.set(k, (edgeCount.get(k) || 0) + 1);
-            }
-          }
-          
-          const centroid = new THREE.Vector3();
-          for (let i = 0; i < posAttr.count; i++) {
-            centroid.x += posAttr.getX(i); centroid.y += posAttr.getY(i); centroid.z += posAttr.getZ(i);
-          }
-          centroid.divideScalar(posAttr.count);
-          
-          const capPos: number[] = [], capNrm: number[] = [];
-          edgeCount.forEach((count, key) => {
-            if (count !== 1) return;
-            const [a, b] = key.split(',').map(Number);
-            const p1 = new THREE.Vector3(posAttr.getX(a), posAttr.getY(a), posAttr.getZ(a));
-            const p2 = new THREE.Vector3(posAttr.getX(b), posAttr.getY(b), posAttr.getZ(b));
-            const mid = new THREE.Vector3().addVectors(p1, p2).multiplyScalar(0.5);
-            
-            let onOriginal = false;
-            const h = getBCell(mid);
-            const nearby = boundarySpatialHash.get(h) || [];
-            for (const eIdx of nearby) {
-              const orig = originalBoundaryEdges[eIdx];
-              const d2 = distToSegmentSq(mid.x, mid.y, mid.z, orig.p1.x, orig.p1.y, orig.p1.z, orig.p2.x, orig.p2.y, orig.p2.z).d2;
-              if (d2 < 1e-6) { onOriginal = true; break; }
-            }
-            
-            if (!onOriginal) {
-              const v1 = p1, v2 = p2, v3 = centroid;
-              capPos.push(v1.x, v1.y, v1.z, v2.x, v2.y, v2.z, v3.x, v3.y, v3.z);
-              const edgeDir = new THREE.Vector3().subVectors(v2, v1);
-              const toCentroid = new THREE.Vector3().subVectors(v3, v1);
-              const n = new THREE.Vector3().crossVectors(edgeDir, toCentroid).normalize();
-              capNrm.push(n.x, n.y, n.z, n.x, n.y, n.z, n.x, n.y, n.z);
-            }
+
+        if (bEdges.length > 0) {
+          const bCentroid = new THREE.Vector3();
+          let avgU = 0, avgV = 0;
+          bEdges.forEach(e => {
+            bCentroid.x += e.a[0] + e.b[0]; bCentroid.y += e.a[1] + e.b[1]; bCentroid.z += e.a[2] + e.b[2];
+            avgU += e.au + e.bu; avgV += e.av + e.bv;
           });
-          
-          if (capPos.length > 0) {
-            const capGeo = new THREE.BufferGeometry();
-            capGeo.setAttribute('position', new THREE.Float32BufferAttribute(capPos, 3));
-            capGeo.setAttribute('normal', new THREE.Float32BufferAttribute(capNrm, 3));
-            const capUv = new Float32Array((capPos.length/3)*2).fill(0.5);
-            capGeo.setAttribute('uv', new THREE.Float32BufferAttribute(capUv, 2));
-            const combined = BufferGeometryUtils.mergeGeometries([finalGeo.toNonIndexed(), capGeo]);
-            if (combined) finalGeo = combined;
-          }
+          bCentroid.divideScalar(bEdges.length * 2);
+          avgU /= (bEdges.length * 2); avgV /= (bEdges.length * 2);
+
+          bEdges.forEach(e => {
+            pos.push(bCentroid.x, bCentroid.y, bCentroid.z, e.b[0], e.b[1], e.b[2], e.a[0], e.a[1], e.a[2]);
+            nrm.push(0, 0, 0, 0, 0, 0, 0, 0, 0); 
+            uv.push(avgU, avgV, e.bu, e.bv, e.au, e.av);
+          });
         }
         
-        finalGeo.computeBoundingSphere();
-        const pieceCentroid = new THREE.Vector3();
-        const posArr = finalGeo.attributes.position.array;
-        for(let i=0; i<posArr.length; i+=3) {
-          pieceCentroid.x += posArr[i]; pieceCentroid.y += posArr[i+1]; pieceCentroid.z += posArr[i+2];
-        }
-        pieceCentroid.divideScalar(posArr.length/3);
+        const newGeo = new THREE.BufferGeometry();
+        newGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(pos), 3));
+        newGeo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(nrm), 3));
+        newGeo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(uv), 2));
         
+        const mergedGeo = BufferGeometryUtils.mergeVertices(newGeo, 0.0001);
+        mergedGeo.computeVertexNormals();
+        mergedGeo.computeBoundingSphere();
+        
+        // Centroid for explosion offset
+        const posArr = mergedGeo.attributes.position.array as Float32Array;
+        const centroid = new THREE.Vector3();
+        for (let i = 0; i < posArr.length; i += 3) {
+          centroid.x += posArr[i]; centroid.y += posArr[i + 1]; centroid.z += posArr[i + 2];
+        }
+        centroid.divideScalar(posArr.length / 3);
+        
+        const filtTex = filteredTextures[colorIdx] || null;
         const newMat = new THREE.MeshStandardMaterial({
-          color: sharedTexture ? 0xffffff : fc.colorObj.clone(),
-          map: sharedTexture ? sharedTexture.clone() : null,
-          roughness: 0.4, metalness: 0, side: THREE.DoubleSide,
+          color: filtTex ? 0xffffff : fc.colorObj.clone(),
+          map: filtTex ? filtTex.clone() : null,
+          roughness: 0.4,
+          metalness: 0,
+          side: THREE.DoubleSide,
         });
         
-        const partMesh = new THREE.Mesh(finalGeo, newMat);
-        const dir = pieceCentroid.clone().sub(modelCenter);
-        if(dir.length() > 0.001) partMesh.position.copy(dir.normalize().multiplyScalar(explodeDistance));
-        else partMesh.position.set(0, explodeDistance, 0);
+        const partMesh = new THREE.Mesh(mergedGeo, newMat);
+        partMesh.name = `Part_${colorIdx}_${root}`;
+        
+        // Offset: push away from model center
+        const dir = centroid.clone().sub(modelCenter);
+        if (dir.length() > 0.001) {
+          dir.normalize();
+          partMesh.position.copy(dir.multiplyScalar(explodeDistance));
+        } else {
+          partMesh.position.set(0, explodeDistance, 0);
+        }
+        
         parts.push(partMesh);
+        totalPieces++;
       });
     });
     
     setExplodedParts(parts);
-    setSelectedPartIndex(null);
-    console.log(`[Knife] Created ${parts.length} color groups`);
+    console.log(`[Knife] Total separated pieces: ${totalPieces}`);
     
     return () => {
       parts.forEach(p => {
@@ -1062,7 +1144,7 @@ function ModelRenderer({ url, filename, onLoaded, selectedColor, detectedColorsR
       });
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [model, isExploded, detectedColorsRef]);
+  }, [model, isExploded]);
 
 
 
@@ -1073,35 +1155,25 @@ function ModelRenderer({ url, filename, onLoaded, selectedColor, detectedColorsR
   if (!model) return null;
 
   return (
-    <>
-      <primitive object={model} visible={!isExploded} />
+    <group>
+      <primitive object={model} />
       {isExploded && explodedParts.map((part, i) => (
         <primitive 
           key={`exploded-${i}`} 
           object={part} 
           onClick={(e: any) => {
-            e.stopPropagation();
-            setSelectedPartIndex(i);
+            if (moveToolEnabled) {
+              e.stopPropagation();
+              setSelectedPart(part);
+            }
           }}
         />
       ))}
-      {isExploded && selectedPartIndex !== null && explodedParts[selectedPartIndex] && (
-        <TransformControls 
-          object={explodedParts[selectedPartIndex]} 
-          mode="translate" 
-          onMouseDown={() => {
-            scene.traverse((child: any) => {
-              if ((child as any).isOrbitControls) (child as any).enabled = false;
-            });
-          }}
-          onMouseUp={() => {
-            scene.traverse((child: any) => {
-              if ((child as any).isOrbitControls) (child as any).enabled = true;
-            });
-          }}
-        />
+      
+      {moveToolEnabled && selectedPart && (
+        <TransformControls object={selectedPart} mode="translate" />
       )}
-      {boundingBox && !isExploded && (() => {
+      {boundingBox && (() => {
         const center = new THREE.Vector3();
         const size = new THREE.Vector3();
         boundingBox.getCenter(center);
@@ -1117,7 +1189,7 @@ function ModelRenderer({ url, filename, onLoaded, selectedColor, detectedColorsR
           </mesh>
         );
       })()}
-    </>
+    </group>
   );
 }
 
@@ -1127,6 +1199,7 @@ const ModelViewer: React.FC<ModelViewerProps> = ({ url, filename, onColorsDetect
   const [isFlattened, setIsFlattened] = useState(false);
   const [isDenoised, setIsDenoised] = useState(false);
   const [isExploded, setIsExploded] = useState(false);
+  const [moveToolEnabled, setMoveToolEnabled] = useState(false);
   const [lightsOff, setLightsOff] = useState(false);
   const [colorThreshold, setColorThreshold] = useState(90);
   const [uvVersion, setUvVersion] = useState(0);
@@ -1277,7 +1350,33 @@ const ModelViewer: React.FC<ModelViewerProps> = ({ url, filename, onColorsDetect
 
   return (
     <div className="viewer-canvas" style={{ position: 'relative', height: '100%', width: '100%' }}>
-      <Canvas camera={{ position: [0, 0, 5], fov: 50 }} dpr={[1, 2]}>
+      {moveToolEnabled && (
+        <div style={{
+          position: 'absolute',
+          top: '24px',
+          left: '50%',
+          transform: 'translateX(-50%)',
+          background: 'rgba(234, 179, 8, 0.9)',
+          color: '#000',
+          padding: '8px 20px',
+          borderRadius: '20px',
+          fontWeight: 'bold',
+          fontSize: '12px',
+          zIndex: 100,
+          boxShadow: '0 4px 15px rgba(0,0,0,0.3)',
+          pointerEvents: 'none',
+          animation: 'fadeInDown 0.5s ease'
+        }}>
+          📍 Click a part to move it
+        </div>
+      )}
+      <Canvas 
+        camera={{ position: [0, 0, 5], fov: 50 }} 
+        dpr={[1, 2]}
+        onPointerMissed={() => {
+          // This will be handled inside ModelRenderer if we pass a way to clear selection
+        }}
+      >
         <Suspense fallback={null}>
           {lightsOff ? (
             <ambientLight intensity={3} />
@@ -1291,10 +1390,22 @@ const ModelViewer: React.FC<ModelViewerProps> = ({ url, filename, onColorsDetect
           )}
           
           <ErrorBoundary fallback={(err) => { handleErrorBoundary(err); return null; }}>
-             <ModelRenderer url={url} filename={filename} onLoaded={extractColors} selectedColor={selectedColor} detectedColorsRef={detectedColorsRef} isFlattened={isFlattened} isDenoised={isDenoised} isExploded={isExploded} onModelUpdated={handleModelUpdated} />
+             <ModelRenderer 
+               key={url}
+               url={url} 
+               filename={filename} 
+               onLoaded={extractColors} 
+               selectedColor={selectedColor} 
+               detectedColorsRef={detectedColorsRef} 
+               isFlattened={isFlattened} 
+               isDenoised={isDenoised} 
+               isExploded={isExploded} 
+               moveToolEnabled={moveToolEnabled}
+               onModelUpdated={handleModelUpdated} 
+             />
           </ErrorBoundary>
           
-          <OrbitControls makeDefault autoRotate autoRotateSpeed={1} enableDamping />
+          <OrbitControls makeDefault autoRotate={false} enableDamping />
         </Suspense>
       </Canvas>
       {loadedModel && (
@@ -1404,6 +1515,28 @@ const ModelViewer: React.FC<ModelViewerProps> = ({ url, filename, onColorsDetect
               }}
             >
               {wireframe ? '🔲 Solid' : '🔳 Wireframe'}
+            </button>
+            <button
+              onClick={() => setMoveToolEnabled(prev => !prev)}
+              disabled={!isExploded}
+              style={{
+                padding: '10px 16px',
+                borderRadius: '8px',
+                border: 'none',
+                cursor: isExploded ? 'pointer' : 'not-allowed',
+                fontWeight: 'bold',
+                fontSize: '12px',
+                letterSpacing: '0.5px',
+                transition: 'all 0.2s ease',
+                opacity: isExploded ? 1 : 0.5,
+                background: moveToolEnabled 
+                  ? 'linear-gradient(135deg, #facc15, #eab308)' 
+                  : 'linear-gradient(135deg, #94a3b8, #64748b)',
+                color: '#fff',
+                boxShadow: '0 4px 12px rgba(0,0,0,0.4)',
+              }}
+            >
+              {moveToolEnabled ? '📍 Move Tool: ON' : '🖱️ Move Tool: OFF'}
             </button>
             <button
               onClick={() => {
