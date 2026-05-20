@@ -6,6 +6,7 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
 import { PLYLoader } from 'three/examples/jsm/loaders/PLYLoader.js';
 import * as BufferGeometryUtils from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
 
 const UVMapVisualizer: React.FC<{ model: THREE.Object3D; uvVersion?: number }> = ({ model, uvVersion }) => {
   const canvasRef = React.useRef<HTMLCanvasElement>(null);
@@ -135,12 +136,12 @@ const colorToRgb = (color: THREE.Color) => {
   return `rgb(${r}, ${g}, ${b})`;
 };
 
-function ModelRenderer({ url, filename, onLoaded, selectedColor, detectedColorsRef, isFlattened, isDenoised, isExploded, moveToolEnabled, onModelUpdated }: { url: string; filename: string; onLoaded: (obj: THREE.Object3D) => void; selectedColor?: string | null; detectedColorsRef?: React.MutableRefObject<any[]>; isFlattened?: boolean; isDenoised?: boolean; isExploded?: boolean; moveToolEnabled?: boolean; onModelUpdated?: () => void }) {
+function ModelRenderer({ url, filename, onLoaded, selectedColor, detectedColorsRef, isFlattened, isDenoised, isExploded, isSubSegmented = false, isAssembled = false, moveToolEnabled, wireframe, cappingMethod, onModelUpdated, explodedParts, setExplodedParts }: { url: string; filename: string; onLoaded: (obj: THREE.Object3D) => void; selectedColor?: string | null; detectedColorsRef?: React.MutableRefObject<any[]>; isFlattened?: boolean; isDenoised?: boolean; isExploded?: boolean; isSubSegmented?: boolean; isAssembled?: boolean; moveToolEnabled?: boolean; wireframe?: boolean; cappingMethod: 'earcut' | 'fan'; onModelUpdated?: () => void; explodedParts: THREE.Object3D[]; setExplodedParts: (parts: THREE.Object3D[]) => void }) {
   const [model, setModel] = useState<THREE.Object3D | null>(null);
   const [error, setError] = useState<Error | null>(null);
   const [boundingBox, setBoundingBox] = useState<THREE.Box3 | null>(null);
-  const [explodedParts, setExplodedParts] = useState<THREE.Object3D[]>([]);
   const [selectedPart, setSelectedPart] = useState<THREE.Object3D | null>(null);
+
 
   useEffect(() => {
     let loader: any;
@@ -211,7 +212,32 @@ function ModelRenderer({ url, filename, onLoaded, selectedColor, detectedColorsR
     return closest;
   }, [detectedColorsRef]);
 
-  // Connected Component Analysis: remove small isolated color patches while preserving sharp edges
+  // Spatial Majority Filter: removes thin 'noise' lines (1-2px) at color boundaries
+  const applySpatialMajority = useCallback((data: Uint8ClampedArray, width: number, height: number) => {
+    const copy = new Uint8ClampedArray(data);
+    for (let y = 1; y < height - 1; y++) {
+      for (let x = 1; x < width - 1; x++) {
+        const i = (y * width + x) * 4;
+        const counts = new Map<string, number>();
+        // Sample 3x3 neighborhood
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            const ni = ((y + dy) * width + (x + dx)) * 4;
+            const k = `${copy[ni]},${copy[ni+1]},${copy[ni+2]}`;
+            counts.set(k, (counts.get(k) || 0) + 1);
+          }
+        }
+        let bestK = "";
+        let maxC = 0;
+        counts.forEach((c, k) => { if (c > maxC) { maxC = c; bestK = k; } });
+        // If the current pixel is a minority in its own 3x3 neighborhood, replace it with the majority
+        if (maxC >= 5) {
+          const [r, g, b] = bestK.split(',').map(Number);
+          data[i] = r; data[i+1] = g; data[i+2] = b;
+        }
+      }
+    }
+  }, []);
   const applyModeFilter = useCallback((data: Uint8ClampedArray, width: number, height: number) => {
     if (!detectedColorsRef?.current || detectedColorsRef.current.length === 0) return;
     const colors = detectedColorsRef.current;
@@ -385,50 +411,153 @@ function ModelRenderer({ url, filename, onLoaded, selectedColor, detectedColorsR
            if (processedMaterials.has(mat)) return;
            processedMaterials.add(mat);
 
-           // === FLATTEN / DENOISE MODE ===
-           if ((isFlattened || isDenoised) && detectedColorsRef?.current && detectedColorsRef.current.length > 0) {
-             // Flatten/Denoise texture maps
-             if (mat.map && mat.userData.originalMap) {
-                 const image = mat.userData.originalMap.image;
-                 const canvas = document.createElement('canvas');
-                 const ctx = canvas.getContext('2d');
-                 const width = image.width || image.naturalWidth || 512;
-                 const height = image.height || image.naturalHeight || 512;
-                 canvas.width = width;
-                 canvas.height = height;
-                 
-                 if (ctx) {
-                   ctx.drawImage(image, 0, 0, width, height);
-                   const imageData = ctx.getImageData(0, 0, width, height);
-                   const data = imageData.data;
-                   
-                   if (isDenoised) {
-                     // Mode filter: quantize + spatial cleanup
-                     applyModeFilter(data, width, height);
-                   } else {
-                     // Simple flatten
-                     for (let i = 0; i < data.length; i += 4) {
-                       const r = data[i] / 255;
-                       const g = data[i+1] / 255;
-                       const b = data[i+2] / 255;
-                       const closest = findClosestColor(r, g, b);
-                       if (closest) {
-                         data[i]   = Math.round(closest.colorObj.r * 255);
-                         data[i+1] = Math.round(closest.colorObj.g * 255);
-                         data[i+2] = Math.round(closest.colorObj.b * 255);
-                       }
-                     }
-                   }
-                   ctx.putImageData(imageData, 0, 0);
-                   
-                   const newMap = new THREE.CanvasTexture(canvas);
-                   newMap.flipY = mat.userData.originalMap.flipY;
-                   newMap.colorSpace = mat.userData.originalMap.colorSpace;
-                   if (mat.map !== mat.userData.originalMap && mat.map) mat.map.dispose();
-                   mat.map = newMap;
-                   mat.needsUpdate = true;
-                 }
-             } else if (mat.color && typeof mat.color.getHexString === 'function' && !mat.vertexColors) {
+            // === ADVANCED ISLAND-BASED CLEANUP ===
+            if ((isFlattened || isDenoised) && detectedColorsRef?.current && detectedColorsRef.current.length > 0) {
+              if (mat.map && mat.userData.originalMap) {
+                  const image = mat.userData.originalMap.image;
+                  const canvas = document.createElement('canvas');
+                  const ctx = canvas.getContext('2d');
+                  const width = image.width || image.naturalWidth || 512;
+                  const height = image.height || image.naturalHeight || 512;
+                  canvas.width = width;
+                  canvas.height = height;
+                  
+                  if (ctx) {
+                    ctx.drawImage(image, 0, 0, width, height);
+                    
+                    // 1. Identify all meshes using this material to find all relevant UV islands
+                    const meshes: THREE.Mesh[] = [];
+                    model.traverse((c: any) => {
+                      if (c.isMesh) {
+                        const m = Array.isArray(c.material) ? c.material : [c.material];
+                        if (m.includes(mat)) meshes.push(c);
+                      }
+                    });
+
+                    // 2. Extract and Process UV Islands
+                    const originalImageData = ctx.getImageData(0, 0, width, height);
+                    const texData = originalImageData.data;
+                    const texFlipY = mat.userData.originalMap.flipY;
+
+                    meshes.forEach(mesh => {
+                      const geo = mesh.geometry;
+                      const uv = geo.attributes.uv;
+                      const index = geo.index;
+                      if (!uv) return;
+
+                      const triangleCount = index ? index.count / 3 : uv.count / 3;
+                      
+                      // Build adjacency for island detection
+                      const vertexToTris = new Map<string, number[]>();
+                      const getVKey = (idx: number) => `${uv.getX(idx).toFixed(4)}|${uv.getY(idx).toFixed(4)}`;
+
+                      for (let i = 0; i < triangleCount; i++) {
+                        const i1 = index ? index.getX(i * 3) : i * 3;
+                        const i2 = index ? index.getX(i * 3 + 1) : i * 3 + 1;
+                        const i3 = index ? index.getX(i * 3 + 2) : i * 3 + 2;
+                        [i1, i2, i3].forEach(idx => {
+                          const k = getVKey(idx);
+                          if (!vertexToTris.has(k)) vertexToTris.set(k, []);
+                          vertexToTris.get(k)!.push(i);
+                        });
+                      }
+
+                      const visited = new Set<number>();
+                      for (let i = 0; i < triangleCount; i++) {
+                        if (visited.has(i)) continue;
+                        
+                        // New Island found via BFS
+                        const island: number[] = [];
+                        const stack = [i];
+                        visited.add(i);
+                        while (stack.length > 0) {
+                          const tri = stack.pop()!;
+                          island.push(tri);
+                          const i1 = index ? index.getX(tri * 3) : tri * 3;
+                          const i2 = index ? index.getX(tri * 3 + 1) : tri * 3 + 1;
+                          const i3 = index ? index.getX(tri * 3 + 2) : tri * 3 + 2;
+                          [i1, i2, i3].forEach(idx => {
+                            vertexToTris.get(getVKey(idx))?.forEach(n => {
+                              if (!visited.has(n)) {
+                                visited.add(n);
+                                stack.push(n);
+                              }
+                            });
+                          });
+                        }
+
+                        // Dominant color in this island (quantized to detected colors)
+                        const colorCounts = new Map<string, number>();
+                        island.forEach(tri => {
+                          const i1 = index ? index.getX(tri * 3) : tri * 3;
+                          const i2 = index ? index.getX(tri * 3 + 1) : tri * 3 + 1;
+                          const i3 = index ? index.getX(tri * 3 + 2) : tri * 3 + 2;
+                          const u = (uv.getX(i1) + uv.getX(i2) + uv.getX(i3)) / 3;
+                          let v = (uv.getY(i1) + uv.getY(i2) + uv.getY(i3)) / 3;
+                          if (texFlipY) v = 1 - v;
+                          
+                          const px = Math.min(width - 1, Math.max(0, Math.floor(u * width)));
+                          const py = Math.min(height - 1, Math.max(0, Math.floor(v * height)));
+                          const pi = (py * width + px) * 4;
+                          
+                          const closest = findClosestColor(texData[pi]/255, texData[pi+1]/255, texData[pi+2]/255);
+                          if (closest) colorCounts.set(closest.hex, (colorCounts.get(closest.hex) || 0) + 1);
+                        });
+
+                        let dominantHex = ""; let maxC = -1;
+                        colorCounts.forEach((c, h) => { if (c > maxC) { maxC = c; dominantHex = h; } });
+
+                        if (dominantHex) {
+                          ctx.fillStyle = dominantHex;
+                          ctx.strokeStyle = dominantHex;
+                          ctx.lineJoin = 'round';
+                          ctx.lineCap = 'round';
+                          ctx.lineWidth = 4; // Substantial bleed (dilation) to prevent sampling errors at seams
+                          
+                          island.forEach(tri => {
+                            const i1 = index ? index.getX(tri * 3) : tri * 3;
+                            const i2 = index ? index.getX(tri * 3 + 1) : tri * 3 + 1;
+                            const i3 = index ? index.getX(tri * 3 + 2) : tri * 3 + 2;
+                            let u1 = uv.getX(i1), v1 = uv.getY(i1);
+                            let u2 = uv.getX(i2), v2 = uv.getY(i2);
+                            let u3 = uv.getX(i3), v3 = uv.getY(i3);
+                            if (texFlipY) { v1 = 1 - v1; v2 = 1 - v2; v3 = 1 - v3; }
+                            
+                            ctx.beginPath();
+                            ctx.moveTo(u1 * width, v1 * height);
+                            ctx.lineTo(u2 * width, v2 * height);
+                            ctx.lineTo(u3 * width, v3 * height);
+                            ctx.closePath();
+                            
+                            // Fill twice and stroke with a thick line to create a "safety margin" around each triangle
+                            ctx.fill();
+                            ctx.stroke(); 
+                            ctx.fill(); 
+                          });
+                        }
+                      }
+                    });
+
+                    const newMap = new THREE.CanvasTexture(canvas);
+                    const orig = mat.userData.originalMap;
+                    
+                    // CRITICAL: Ensure color space matches to avoid "pale/washed out" colors
+                    newMap.colorSpace = orig.colorSpace || THREE.SRGBColorSpace;
+                    
+                    // Copy all other important properties to maintain visual parity
+                    newMap.flipY = orig.flipY;
+                    newMap.wrapS = orig.wrapS;
+                    newMap.wrapT = orig.wrapT;
+                    newMap.magFilter = orig.magFilter;
+                    newMap.minFilter = orig.minFilter;
+                    newMap.anisotropy = orig.anisotropy || 1;
+                    newMap.generateMipmaps = orig.generateMipmaps;
+                    
+                    if (mat.map !== orig && mat.map) mat.map.dispose();
+                    mat.map = newMap;
+                    mat.needsUpdate = true;
+                  }
+              } else if (mat.color && typeof mat.color.getHexString === 'function' && !mat.vertexColors) {
                  // Flatten/Denoise solid material color
                  const closest = findClosestColor(mat.color.r, mat.color.g, mat.color.b);
                  if (closest) {
@@ -609,7 +738,7 @@ function ModelRenderer({ url, filename, onLoaded, selectedColor, detectedColorsR
     
     // Notify parent that model visuals updated (for UV visualizer refresh)
     if (onModelUpdated) onModelUpdated();
-  }, [model, selectedColor, isFlattened, isDenoised, findClosestColor, applyModeFilter, onModelUpdated]);
+  }, [model, selectedColor, isFlattened, isDenoised, wireframe, cappingMethod, findClosestColor, applySpatialMajority, applyModeFilter, onModelUpdated]);
 
 
   useEffect(() => {
@@ -617,6 +746,23 @@ function ModelRenderer({ url, filename, onLoaded, selectedColor, detectedColorsR
       setSelectedPart(null);
     }
   }, [moveToolEnabled, isExploded]);
+
+  // Sync wireframe to all parts (original or exploded)
+  useEffect(() => {
+    const applyWireframe = (obj: THREE.Object3D) => {
+      obj.traverse((child: any) => {
+        if (child.isMesh && child.material) {
+          const materials = Array.isArray(child.material) ? child.material : [child.material];
+          materials.forEach((m: any) => {
+            m.wireframe = !!wireframe;
+            m.needsUpdate = true;
+          });
+        }
+      });
+    };
+    if (model) applyWireframe(model);
+    explodedParts.forEach(applyWireframe);
+  }, [model, explodedParts, wireframe]);
 
   // === ADAPTIVE KNIFE CUT: RECURSIVE FACE SPLITTING ===
   useEffect(() => {
@@ -714,7 +860,7 @@ function ModelRenderer({ url, filename, onLoaded, selectedColor, detectedColorsR
       bk.uvs.push(a.u, a.v, b.u, b.v, c.u, c.v);
     };
     
-    const MAX_DEPTH = 6;
+    const MAX_DEPTH = 5;
     let totalOrigFaces = 0;
     let totalSubTris = 0;
     let splitFaces = 0;
@@ -965,7 +1111,7 @@ function ModelRenderer({ url, filename, onLoaded, selectedColor, detectedColorsR
     const parts: THREE.Object3D[] = [];
     let totalPieces = 0;
     
-    const quantize = (v: number) => Math.round(v * 10000);
+    const quantize = (v: number) => Math.round(v * 1000000);
     const vtxKey = (x: number, y: number, z: number) => `${quantize(x)},${quantize(y)},${quantize(z)}`;
     
     buckets.forEach((bucket, colorIdx) => {
@@ -1069,7 +1215,7 @@ function ModelRenderer({ url, filename, onLoaded, selectedColor, detectedColorsR
           if (!edgeDirCount.has(`${k2}|${k1}`)) bEdges.push(edgeDirToData.get(ek)!);
         });
 
-        // 2. Identify and cap individual boundary holes (connected components of boundary edges)
+        // 2. Identify and cap ALL boundary loops (Multi-loop support)
         const bVertexToEdges = new Map<string, number[]>();
         bEdges.forEach((e, idx) => {
           const kA = vtxKey(e.a[0], e.a[1], e.a[2]);
@@ -1080,68 +1226,127 @@ function ModelRenderer({ url, filename, onLoaded, selectedColor, detectedColorsR
           bVertexToEdges.get(kB)!.push(idx);
         });
 
-        const edgeVisited = new Set<number>();
+        const edgeUsed = new Set<number>();
         for (let i = 0; i < bEdges.length; i++) {
-          if (edgeVisited.has(i)) continue;
+          if (edgeUsed.has(i)) continue;
 
-          // Find all edges connected in this specific hole
-          const holeEdges: number[] = [];
-          const stack = [i];
-          edgeVisited.add(i);
-
-          while (stack.length > 0) {
-            const currIdx = stack.pop()!;
-            holeEdges.push(currIdx);
+          // Trace a single continuous loop
+          const loop: typeof bEdges = [];
+          let currIdx = i;
+          const startV = vtxKey(bEdges[i].a[0], bEdges[i].a[1], bEdges[i].a[2]);
+          
+          while (currIdx !== -1) {
             const e = bEdges[currIdx];
-            const vKeys = [vtxKey(e.a[0], e.a[1], e.a[2]), vtxKey(e.b[0], e.b[1], e.b[2])];
+            loop.push(e);
+            edgeUsed.add(currIdx);
             
-            vKeys.forEach(vk => {
-              const neighbors = bVertexToEdges.get(vk);
-              if (neighbors) {
-                neighbors.forEach(nIdx => {
-                  if (!edgeVisited.has(nIdx)) {
-                    edgeVisited.add(nIdx);
-                    stack.push(nIdx);
-                  }
-                });
+            const nextV = vtxKey(e.b[0], e.b[1], e.b[2]);
+            if (nextV === startV) break; // Closed
+
+            let nextIdx = -1;
+            const neighbors = bVertexToEdges.get(nextV);
+            if (neighbors) {
+              for (const nIdx of neighbors) {
+                if (!edgeUsed.has(nIdx) && vtxKey(bEdges[nIdx].a[0], bEdges[nIdx].a[1], bEdges[nIdx].a[2]) === nextV) {
+                  nextIdx = nIdx;
+                  break;
+                }
               }
-            });
+            }
+            currIdx = nextIdx;
           }
 
-          if (holeEdges.length > 0) {
-            // Cap this hole with a local centroid
-            const lCentroid = new THREE.Vector3();
-            let lAvgU = 0, lAvgV = 0;
-            const uniqueVtx = new Set<string>();
-            
-            holeEdges.forEach(idx => {
-              const e = bEdges[idx];
-              const ka = vtxKey(e.a[0], e.a[1], e.a[2]);
-              const kb = vtxKey(e.b[0], e.b[1], e.b[2]);
-              if (!uniqueVtx.has(ka)) {
+            if (loop.length >= 3) {
+              const lCentroid = new THREE.Vector3();
+              const newellN = new THREE.Vector3(0, 0, 0);
+              loop.forEach(e => {
                 lCentroid.x += e.a[0]; lCentroid.y += e.a[1]; lCentroid.z += e.a[2];
-                lAvgU += e.au; lAvgV += e.av;
-                uniqueVtx.add(ka);
-              }
-              if (!uniqueVtx.has(kb)) {
-                lCentroid.x += e.b[0]; lCentroid.y += e.b[1]; lCentroid.z += e.b[2];
-                lAvgU += e.bu; lAvgV += e.bv;
-                uniqueVtx.add(kb);
-              }
-            });
-            lCentroid.divideScalar(uniqueVtx.size);
-            lAvgU /= uniqueVtx.size; lAvgV /= uniqueVtx.size;
+                newellN.x += (e.a[1] - e.b[1]) * (e.a[2] + e.b[2]);
+                newellN.y += (e.a[2] - e.b[2]) * (e.a[0] + e.b[0]);
+                newellN.z += (e.a[0] - e.b[0]) * (e.a[1] + e.b[1]);
+              });
+              lCentroid.divideScalar(loop.length);
+              newellN.normalize();
 
-            holeEdges.forEach(idx => {
-              const e = bEdges[idx];
-              // Cap triangle: Centroid -> B -> A
-              pos.push(lCentroid.x, lCentroid.y, lCentroid.z);
-              pos.push(e.b[0], e.b[1], e.b[2]);
-              pos.push(e.a[0], e.a[1], e.a[2]);
-              nrm.push(0, 0, 0, 0, 0, 0, 0, 0, 0); 
-              uv.push(lAvgU, lAvgV, e.bu, e.bv, e.au, e.av);
-            });
-          }
+              if (cappingMethod === 'fan') {
+                // Method: Center Point (Triangle Fan) - Double-sided for Unity
+                const avgU = loop.reduce((sum, e) => sum + e.au, 0) / loop.length;
+                const avgV = loop.reduce((sum, e) => sum + e.av, 0) / loop.length;
+                
+                loop.forEach(e => {
+                  const vA = new THREE.Vector3(e.a[0], e.a[1], e.a[2]);
+                  const vB = new THREE.Vector3(e.b[0], e.b[1], e.b[2]);
+                  const vC = lCentroid;
+                  
+                  const edge1 = new THREE.Vector3().subVectors(vB, vA);
+                  const edge2 = new THREE.Vector3().subVectors(vC, vA);
+                  const cross = new THREE.Vector3().crossVectors(edge1, edge2);
+                  
+                  // Front face
+                  if (cross.dot(newellN) < 0) {
+                    pos.push(vC.x, vC.y, vC.z, vA.x, vA.y, vA.z, vB.x, vB.y, vB.z);
+                    uv.push(avgU, avgV, e.au, e.av, e.bu, e.bv);
+                  } else {
+                    pos.push(vC.x, vC.y, vC.z, vB.x, vB.y, vB.z, vA.x, vA.y, vA.z);
+                    uv.push(avgU, avgV, e.bu, e.bv, e.au, e.av);
+                  }
+                  nrm.push(newellN.x, newellN.y, newellN.z, newellN.x, newellN.y, newellN.z, newellN.x, newellN.y, newellN.z);
+                  
+                  // Back face (reversed winding + inverted normal)
+                  if (cross.dot(newellN) < 0) {
+                    pos.push(vC.x, vC.y, vC.z, vB.x, vB.y, vB.z, vA.x, vA.y, vA.z);
+                    uv.push(avgU, avgV, e.bu, e.bv, e.au, e.av);
+                  } else {
+                    pos.push(vC.x, vC.y, vC.z, vA.x, vA.y, vA.z, vB.x, vB.y, vB.z);
+                    uv.push(avgU, avgV, e.au, e.av, e.bu, e.bv);
+                  }
+                  nrm.push(-newellN.x, -newellN.y, -newellN.z, -newellN.x, -newellN.y, -newellN.z, -newellN.x, -newellN.y, -newellN.z);
+                });
+              } else {
+                // Method: Optimized (Earcut) - Double-sided for Unity
+                const tX = new THREE.Vector3();
+                if (Math.abs(newellN.y) > 0.9) tX.set(1, 0, 0); else tX.set(0, 1, 0);
+                tX.cross(newellN).normalize();
+                const tY = new THREE.Vector3().crossVectors(newellN, tX).normalize();
+
+                const points2D = loop.map(e => {
+                  const p = new THREE.Vector3().fromArray(e.a).sub(lCentroid);
+                  return new THREE.Vector2(p.dot(tX), p.dot(tY));
+                });
+
+                try {
+                  const triangles = THREE.ShapeUtils.triangulateShape(points2D, []);
+                  triangles.forEach(triIndices => {
+                    // Front face
+                    for (let k = 0; k < 3; k++) {
+                      const e = loop[triIndices[k]];
+                      pos.push(e.a[0], e.a[1], e.a[2]);
+                      nrm.push(newellN.x, newellN.y, newellN.z);
+                      uv.push(e.au, e.av);
+                    }
+                    // Back face (reversed winding + inverted normal)
+                    for (let k = 2; k >= 0; k--) {
+                      const e = loop[triIndices[k]];
+                      pos.push(e.a[0], e.a[1], e.a[2]);
+                      nrm.push(-newellN.x, -newellN.y, -newellN.z);
+                      uv.push(e.au, e.av);
+                    }
+                  });
+                } catch (e) {
+                  // Fallback to fan — also double-sided
+                  loop.forEach(e => {
+                    // Front
+                    pos.push(lCentroid.x, lCentroid.y, lCentroid.z, e.b[0], e.b[1], e.b[2], e.a[0], e.a[1], e.a[2]);
+                    nrm.push(newellN.x, newellN.y, newellN.z, newellN.x, newellN.y, newellN.z, newellN.x, newellN.y, newellN.z);
+                    uv.push(e.au, e.av, e.bu, e.bv, e.au, e.av);
+                    // Back (reversed)
+                    pos.push(lCentroid.x, lCentroid.y, lCentroid.z, e.a[0], e.a[1], e.a[2], e.b[0], e.b[1], e.b[2]);
+                    nrm.push(-newellN.x, -newellN.y, -newellN.z, -newellN.x, -newellN.y, -newellN.z, -newellN.x, -newellN.y, -newellN.z);
+                    uv.push(e.au, e.av, e.au, e.av, e.bu, e.bv);
+                  });
+                }
+              }
+            }
         }
         
         const newGeo = new THREE.BufferGeometry();
@@ -1177,8 +1382,12 @@ function ModelRenderer({ url, filename, onLoaded, selectedColor, detectedColorsR
         const dir = centroid.clone().sub(modelCenter);
         if (dir.length() > 0.001) {
           dir.normalize();
+          partMesh.userData.explosionDir = dir.clone();
+          partMesh.userData.originalPosition = partMesh.position.clone();
           partMesh.position.copy(dir.multiplyScalar(explodeDistance));
         } else {
+          partMesh.userData.explosionDir = new THREE.Vector3(0, 1, 0);
+          partMesh.userData.originalPosition = partMesh.position.clone();
           partMesh.position.set(0, explodeDistance, 0);
         }
         
@@ -1187,8 +1396,369 @@ function ModelRenderer({ url, filename, onLoaded, selectedColor, detectedColorsR
       });
     });
     
+    // Helper: Calculate Volume of a closed mesh
+    const calculateVolume = (geo: THREE.BufferGeometry) => {
+      let volume = 0;
+      const pos = geo.attributes.position;
+      const index = geo.index;
+      if (!pos) return 0;
+      const count = index ? index.count : pos.count;
+      const vA = new THREE.Vector3(), vB = new THREE.Vector3(), vC = new THREE.Vector3();
+      for (let i = 0; i < count; i += 3) {
+        const i1 = index ? index.getX(i) : i;
+        const i2 = index ? index.getX(i + 1) : i + 1;
+        const i3 = index ? index.getX(i + 2) : i + 2;
+        vA.fromBufferAttribute(pos, i1);
+        vB.fromBufferAttribute(pos, i2);
+        vC.fromBufferAttribute(pos, i3);
+        volume += vA.dot(vB.cross(vC)) / 6.0;
+      }
+      return Math.abs(volume);
+    };
+
+    if (isSubSegmented) {
+      console.log("[Knife] Performing secondary sub-segmentation...");
+      const partsWithVol = parts.map(p => ({
+        mesh: p as THREE.Mesh,
+        vol: calculateVolume((p as THREE.Mesh).geometry)
+      })).sort((a, b) => b.vol - a.vol);
+
+      const subParts: THREE.Object3D[] = [];
+      
+      const applySubSplit = (mesh: THREE.Mesh, mode: '4-way' | '2-way') => {
+        const geo = mesh.geometry;
+        const posAttr = geo.attributes.position;
+        const uvAttr = geo.attributes.uv;
+        const indexAttr = geo.index;
+        if (!posAttr) return;
+
+        // 1. PCA to find the "Bone" (Major Axis)
+        const vertices: THREE.Vector3[] = [];
+        const centroid = new THREE.Vector3(0,0,0);
+        for (let i = 0; i < posAttr.count; i++) {
+          const v = new THREE.Vector3(posAttr.getX(i), posAttr.getY(i), posAttr.getZ(i));
+          vertices.push(v);
+          centroid.add(v);
+        }
+        centroid.divideScalar(vertices.length);
+
+        let cXX=0, cXY=0, cXZ=0, cYY=0, cYZ=0, cZZ=0;
+        vertices.forEach(v => {
+          const dx = v.x - centroid.x; const dy = v.y - centroid.y; const dz = v.z - centroid.z;
+          cXX += dx*dx; cXY += dx*dy; cXZ += dx*dz; cYY += dy*dy; cYZ += dy*dz; cZZ += dz*dz;
+        });
+
+        let major = new THREE.Vector3(1,1,1).normalize();
+        for(let i=0; i<10; i++) {
+           const next = new THREE.Vector3(
+             cXX*major.x + cXY*major.y + cXZ*major.z,
+             cXY*major.x + cYY*major.y + cYZ*major.z,
+             cXZ*major.x + cYZ*major.y + cZZ*major.z
+           );
+           if (next.length() === 0) break;
+           major = next.normalize();
+        }
+
+        // Force a perfectly orthogonal second axis (Width)
+        let second = new THREE.Vector3();
+        if (Math.abs(major.y) > 0.9) second.set(1, 0, 0); else second.set(0, 1, 0);
+        second.cross(major).normalize();
+
+        const numQuads = mode === '4-way' ? 4 : 2;
+        const subBuckets: { pos: number[], uv: number[] }[] = Array.from({length: numQuads}, () => ({ pos: [], uv: [] }));
+
+        const splitTriangle = (v1: any, v2: any, v3: any, mode: '4-way' | '2-way') => {
+          const process = (tri: any[], planeNormal: THREE.Vector3, planePoint: THREE.Vector3): any[][] => {
+            const dists = tri.map(v => new THREE.Vector3(v.x,v.y,v.z).sub(planePoint).dot(planeNormal));
+            const side = dists.map(d => d > 0);
+            if (side[0] === side[1] && side[1] === side[2]) return [tri];
+
+            const result: any[][] = [];
+            const pS: any[] = [], pN: any[] = [];
+            for (let i = 0; i < 3; i++) { 
+              if (side[i]) { pS.push(tri[i]); } 
+              else { pN.push(tri[i]); } 
+            }
+
+            const interpolate = (va: any, vb: any) => {
+              const dA = dists[tri.indexOf(va)];
+              const dB = dists[tri.indexOf(vb)];
+              const f = -dA / (dB - dA);
+              return {
+                x: va.x + (vb.x - va.x) * f, y: va.y + (vb.y - va.y) * f, z: va.z + (vb.z - va.z) * f,
+                u: va.u + (vb.u - va.u) * f, v: va.v + (vb.v - va.v) * f
+              };
+            };
+
+            if (pS.length === 1) {
+              const vS = pS[0], vN1 = pN[0], vN2 = pN[1];
+              const i1 = interpolate(vN1, vS), i2 = interpolate(vN2, vS);
+              result.push([vN1, i1, vN2], [i1, i2, vN2], [vS, i1, i2]);
+            } else {
+              const vN = pN[0], vS1 = pS[0], vS2 = pS[1];
+              const i1 = interpolate(vN, vS1), i2 = interpolate(vN, vS2);
+              result.push([vN, i1, i2], [i1, vS1, i2], [vS1, vS2, i2]);
+            }
+            return result;
+          };
+
+          let tris = [[v1, v2, v3]];
+          
+          // Primary Split: Perpendicular to Major Axis
+          const tris1: any[][] = [];
+          tris.forEach(t => process(t, major, centroid).forEach(nt => tris1.push(nt)));
+          tris = tris1;
+          
+          // Secondary Split: Perpendicular to second axis (if 4-way)
+          if (mode === '4-way') {
+            const tris2: any[][] = [];
+            tris.forEach(t => process(t, second, centroid).forEach(nt => tris2.push(nt)));
+            tris = tris2;
+          }
+
+          tris.forEach(t => {
+            const mid = new THREE.Vector3((t[0].x+t[1].x+t[2].x)/3, (t[0].y+t[1].y+t[2].y)/3, (t[0].z+t[1].z+t[2].z)/3);
+            const dotMajor = mid.clone().sub(centroid).dot(major);
+            const dotSecond = mid.clone().sub(centroid).dot(second);
+            
+            let target = 0;
+            if (mode === '4-way') {
+              if (dotMajor > 0) target = dotSecond > 0 ? 0 : 1;
+              else target = dotSecond > 0 ? 2 : 3;
+            } else {
+              target = dotMajor > 0 ? 0 : 1;
+            }
+            const b = subBuckets[target];
+            t.forEach(v => { b.pos.push(v.x, v.y, v.z); b.uv.push(v.u, v.v); });
+          });
+        };
+
+        const fCount = indexAttr ? indexAttr.count / 3 : posAttr.count / 3;
+        for (let fi = 0; fi < fCount; fi++) {
+          const i1 = indexAttr ? indexAttr.getX(fi * 3) : fi * 3;
+          const i2 = indexAttr ? indexAttr.getX(fi * 3 + 1) : fi * 3 + 1;
+          const i3 = indexAttr ? indexAttr.getX(fi * 3 + 2) : fi * 3 + 2;
+          const v1 = { x: posAttr.getX(i1), y: posAttr.getY(i1), z: posAttr.getZ(i1), u: uvAttr ? uvAttr.getX(i1) : 0, v: uvAttr ? uvAttr.getY(i1) : 0 };
+          const v2 = { x: posAttr.getX(i2), y: posAttr.getY(i2), z: posAttr.getZ(i2), u: uvAttr ? uvAttr.getX(i2) : 0, v: uvAttr ? uvAttr.getY(i2) : 0 };
+          const v3 = { x: posAttr.getX(i3), y: posAttr.getY(i3), z: posAttr.getZ(i3), u: uvAttr ? uvAttr.getX(i3) : 0, v: uvAttr ? uvAttr.getY(i3) : 0 };
+          splitTriangle(v1, v2, v3, mode);
+        }
+
+        // === CAP GENERATION: Scan bucket vertices on cut planes ===
+        const capBucket = (bucketPos: number[], planeNormal: THREE.Vector3, planePoint: THREE.Vector3) => {
+          const eps = 1e-3; // Increased epsilon for better vertex capture
+          
+          // Find all vertices in this bucket that lie ON the cut plane
+          const onPlane: {x: number, y: number, z: number}[] = [];
+          const vertCount = bucketPos.length / 3;
+          for (let i = 0; i < vertCount; i++) {
+            const px = bucketPos[i*3], py = bucketPos[i*3+1], pz = bucketPos[i*3+2];
+            const dist = Math.abs((px - planePoint.x) * planeNormal.x + (py - planePoint.y) * planeNormal.y + (pz - planePoint.z) * planeNormal.z);
+            if (dist < eps) {
+              // De-duplicate
+              let found = false;
+              for (const op of onPlane) {
+                if (Math.abs(op.x - px) < eps && Math.abs(op.y - py) < eps && Math.abs(op.z - pz) < eps) { found = true; break; }
+              }
+              if (!found) onPlane.push({x: px, y: py, z: pz});
+            }
+          }
+          
+          if (onPlane.length < 3) return;
+          
+          // Build 2D basis on the cut plane
+          const capCenter = new THREE.Vector3(0,0,0);
+          onPlane.forEach(p => capCenter.add(new THREE.Vector3(p.x, p.y, p.z)));
+          capCenter.divideScalar(onPlane.length);
+          
+          let tangent = new THREE.Vector3();
+          if (Math.abs(planeNormal.y) > 0.9) tangent.set(1,0,0); else tangent.set(0,1,0);
+          tangent.cross(planeNormal).normalize();
+          const bitangent = planeNormal.clone().cross(tangent).normalize();
+          
+          const projected = onPlane.map(p => {
+            const rel = new THREE.Vector3(p.x - capCenter.x, p.y - capCenter.y, p.z - capCenter.z);
+            return { u2d: rel.dot(tangent), v2d: rel.dot(bitangent), orig: p };
+          });
+          
+          projected.sort((a, b) => Math.atan2(a.v2d, a.u2d) - Math.atan2(b.v2d, b.u2d));
+          const hull = convexHull2D(projected.map(p => [p.u2d, p.v2d] as [number, number]));
+          const hullPoints = hull.map(idx => projected[idx]);
+          
+          if (hullPoints.length < 3) return;
+          
+          // Fan triangulate DOUBLE-SIDED for Unity compatibility
+          // Emit both CW and CCW triangles so caps are visible regardless of material culling
+          const capPos: number[] = [];
+          for (let i = 0; i < hullPoints.length; i++) {
+            const pA = hullPoints[i].orig;
+            const pB = hullPoints[(i + 1) % hullPoints.length].orig;
+            // Front face (CW)
+            capPos.push(capCenter.x, capCenter.y, capCenter.z);
+            capPos.push(pA.x, pA.y, pA.z);
+            capPos.push(pB.x, pB.y, pB.z);
+            // Back face (CCW) — reversed winding
+            capPos.push(capCenter.x, capCenter.y, capCenter.z);
+            capPos.push(pB.x, pB.y, pB.z);
+            capPos.push(pA.x, pA.y, pA.z);
+          }
+          
+          bucketPos.push(...capPos);
+        };
+        
+        // Simple 2D convex hull (Andrew's monotone chain)
+        const convexHull2D = (points: [number, number][]): number[] => {
+          const n = points.length;
+          if (n < 3) return points.map((_, i) => i);
+          
+          const indexed = points.map((p, i) => ({x: p[0], y: p[1], idx: i}));
+          indexed.sort((a, b) => a.x - b.x || a.y - b.y);
+          
+          const cross = (O: typeof indexed[0], A: typeof indexed[0], B: typeof indexed[0]) =>
+            (A.x - O.x) * (B.y - O.y) - (A.y - O.y) * (B.x - O.x);
+          
+          const lower: typeof indexed = [];
+          for (const p of indexed) {
+            while (lower.length >= 2 && cross(lower[lower.length-2], lower[lower.length-1], p) <= 0) lower.pop();
+            lower.push(p);
+          }
+          const upper: typeof indexed = [];
+          for (let i = indexed.length - 1; i >= 0; i--) {
+            const p = indexed[i];
+            while (upper.length >= 2 && cross(upper[upper.length-2], upper[upper.length-1], p) <= 0) upper.pop();
+            upper.push(p);
+          }
+          
+          lower.pop(); upper.pop();
+          return [...lower, ...upper].map(p => p.idx);
+        };
+
+        subBuckets.forEach((b, idx) => {
+          if (b.pos.length === 0) return;
+          
+          // Cap each cut plane that this bucket touches
+          if (mode === '4-way') {
+            const majorDir = idx < 2 ? major.clone() : major.clone().negate();
+            const secondDir = idx % 2 === 0 ? second.clone() : second.clone().negate();
+            capBucket(b.pos, majorDir, centroid);
+            capBucket(b.pos, secondDir, centroid);
+          } else {
+            const majorDir = idx === 0 ? major.clone() : major.clone().negate();
+            capBucket(b.pos, majorDir, centroid);
+          }
+          
+          // Pad UV for cap vertices
+          while (b.uv.length < b.pos.length / 3 * 2) b.uv.push(0.5, 0.5);
+          
+          // === MAKE ENTIRE SUB-SEGMENT DOUBLE-SIDED ===
+          // Duplicate ALL triangles (body + caps) with reversed winding
+          // This guarantees visibility in Unity regardless of material culling settings
+          const origTriCount = b.pos.length / 9; // each triangle = 9 floats (3 verts * 3 coords)
+          const dblPos: number[] = [...b.pos];
+          const dblUv: number[] = [...b.uv];
+          
+          for (let ti = 0; ti < origTriCount; ti++) {
+            const base = ti * 9;
+            // Original: v0, v1, v2 → Reversed: v0, v2, v1
+            dblPos.push(
+              b.pos[base], b.pos[base+1], b.pos[base+2],     // v0
+              b.pos[base+6], b.pos[base+7], b.pos[base+8],   // v2
+              b.pos[base+3], b.pos[base+4], b.pos[base+5]    // v1
+            );
+            const uvBase = ti * 6;
+            dblUv.push(
+              b.uv[uvBase], b.uv[uvBase+1],         // uv0
+              b.uv[uvBase+4], b.uv[uvBase+5],       // uv2
+              b.uv[uvBase+2], b.uv[uvBase+3]         // uv1
+            );
+          }
+          
+          const sGeo = new THREE.BufferGeometry();
+          sGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(dblPos), 3));
+          if (dblUv.length > 0) sGeo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(dblUv), 2));
+          sGeo.computeVertexNormals();
+          
+          const sMesh = new THREE.Mesh(sGeo, (mesh.material as THREE.Material).clone());
+          sMesh.position.copy(mesh.position);
+          
+          // SCALE DOWN SLIGHTLY: To avoid overlap and create a clean gap
+          // We scale relative to the sub-part's own center
+          sGeo.computeBoundingBox();
+          const subCenter = new THREE.Vector3();
+          sGeo.boundingBox!.getCenter(subCenter);
+          
+          // Apply scale 0.97 to geometry relative to its local center
+          const scaleFactor = 0.7;
+          const posArrSub = sGeo.attributes.position;
+          for (let i = 0; i < posArrSub.count; i++) {
+            let px = posArrSub.getX(i), py = posArrSub.getY(i), pz = posArrSub.getZ(i);
+            // Move to origin relative to subCenter
+            px -= subCenter.x; py -= subCenter.y; pz -= subCenter.z;
+            // Scale
+            px *= scaleFactor; py *= scaleFactor; pz *= scaleFactor;
+            // Move back
+            px += subCenter.x; py += subCenter.y; pz += subCenter.z;
+            posArrSub.setXYZ(i, px, py, pz);
+          }
+          posArrSub.needsUpdate = true;
+          
+          const subExplodeDist = 1.0; 
+          const subOffset = new THREE.Vector3();
+          if (mode === '4-way') {
+            const dirMajor = major.clone().multiplyScalar(subExplodeDist * (idx < 2 ? 1 : -1));
+            const dirSecond = second.clone().multiplyScalar(subExplodeDist * (idx % 2 === 0 ? 1 : -1));
+            subOffset.add(dirMajor).add(dirSecond);
+          } else {
+            subOffset.add(major.clone().multiplyScalar(subExplodeDist * (idx === 0 ? 1 : -1)));
+          }
+          
+          // Initial position is parent position + subOffset
+          sMesh.position.add(subOffset);
+          
+          // For assembly logic: originalPosition is parent's position
+          // explosionDir is the combined vector to push it out
+          sMesh.userData.originalPosition = mesh.position.clone();
+          sMesh.userData.explosionDir = subOffset.clone().normalize();
+          // We add a default explosion distance for subparts so they push out further than parent
+          sMesh.userData.subBaseOffset = subOffset.clone(); 
+          
+          sMesh.name = `${mesh.name}_Sub_${idx}`;
+          subParts.push(sMesh);
+        });
+      };
+
+      if (partsWithVol.length >= 1) applySubSplit(partsWithVol[0].mesh, '4-way');
+      if (partsWithVol.length >= 2) applySubSplit(partsWithVol[1].mesh, '2-way');
+      
+      subParts.forEach(sp => parts.push(sp));
+    }
+
+    if (isExploded) {
+      console.log("[Explode] Re-calculating part positions...");
+      const finalDistance = isAssembled ? 0 : explodeDistance;
+      
+      parts.forEach((part) => {
+        if (!part.userData.originalPosition) {
+           part.userData.originalPosition = part.position.clone();
+        }
+        
+        if (part.userData.explosionDir) {
+          const dir = part.userData.explosionDir as THREE.Vector3;
+          const subBase = (part.userData.subBaseOffset as THREE.Vector3) || new THREE.Vector3(0,0,0);
+          
+          // Total offset = base sub-segment offset (if any) + global explosion
+          // Both are zeroed if isAssembled is true
+          const multiplier = isAssembled ? 0 : 1;
+          
+          part.position.copy(part.userData.originalPosition)
+            .add(subBase.clone().multiplyScalar(multiplier))
+            .add(dir.clone().multiplyScalar(finalDistance));
+        }
+      });
+    }
+
     setExplodedParts(parts);
-    console.log(`[Knife] Total separated pieces: ${totalPieces}`);
+    console.log(`[Knife] Total separated pieces: ${parts.length}`);
     
     return () => {
       parts.forEach(p => {
@@ -1202,7 +1772,7 @@ function ModelRenderer({ url, filename, onLoaded, selectedColor, detectedColorsR
       });
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [model, isExploded]);
+  }, [model, isExploded, isSubSegmented, isAssembled]);
 
 
 
@@ -1254,21 +1824,64 @@ function ModelRenderer({ url, filename, onLoaded, selectedColor, detectedColorsR
 const ModelViewer: React.FC<ModelViewerProps> = ({ url, filename, onColorsDetected, onError, selectedColor }) => {
   const detectedColorsRef = React.useRef<any[]>([]);
   const [loadedModel, setLoadedModel] = useState<THREE.Object3D | null>(null);
+  const [explodedParts, setExplodedParts] = useState<THREE.Object3D[]>([]);
   const [isFlattened, setIsFlattened] = useState(false);
-  const [isDenoised, setIsDenoised] = useState(false);
   const [isExploded, setIsExploded] = useState(false);
+  const [isAssembled, setIsAssembled] = useState(false);
+  const [isDenoised, setIsDenoised] = useState(false);
+  const [isSubSegmented, setIsSubSegmented] = useState(false);
   const [moveToolEnabled, setMoveToolEnabled] = useState(false);
   const [lightsOff, setLightsOff] = useState(false);
   const [colorThreshold, setColorThreshold] = useState(90);
+  const [cappingMethod, setCappingMethod] = useState<'earcut' | 'fan'>('earcut');
   const [uvVersion, setUvVersion] = useState(0);
   const [wireframe, setWireframe] = useState(false);
   const cachedModelRef = React.useRef<THREE.Object3D | null>(null);
   
+  const handleSubSegment = () => {
+    setIsSubSegmented(prev => !prev);
+  };
+
   const handleModelUpdated = useCallback(() => {
     setUvVersion(v => v + 1);
     // Colors are NO LONGER auto-refreshed here. User must click "Detect Colors" button.
   }, []);
   
+  const handleExportGLB = useCallback(() => {
+    if (!explodedParts || explodedParts.length === 0) {
+      alert("Please explode the model first to export separate parts!");
+      return;
+    }
+
+    const exporter = new GLTFExporter();
+    const exportGroup = new THREE.Group();
+    
+    // Clone parts to avoid modifying the scene
+    explodedParts.forEach(part => {
+      const clone = part.clone();
+      exportGroup.add(clone);
+    });
+
+    exporter.parse(
+      exportGroup,
+      (result) => {
+        const output = result instanceof ArrayBuffer ? result : JSON.stringify(result);
+        const blob = new Blob([output], { type: 'application/octet-stream' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `${filename.split('.')[0]}_processed.glb`;
+        link.click();
+        URL.revokeObjectURL(url);
+      },
+      (error) => {
+        console.error("Export error:", error);
+        alert("Failed to export GLB. Check console for details.");
+      },
+      { binary: true }
+    );
+  }, [explodedParts, filename]);
+
   const extractColors = useCallback((object: THREE.Object3D, threshold: number = 90) => {
     setLoadedModel(object);
     cachedModelRef.current = object;
@@ -1457,9 +2070,15 @@ const ModelViewer: React.FC<ModelViewerProps> = ({ url, filename, onColorsDetect
                detectedColorsRef={detectedColorsRef} 
                isFlattened={isFlattened} 
                isDenoised={isDenoised} 
-               isExploded={isExploded} 
+               isExploded={isExploded}
+               isSubSegmented={isSubSegmented} 
+               isAssembled={isAssembled}
                moveToolEnabled={moveToolEnabled}
+               wireframe={wireframe}
+               cappingMethod={cappingMethod}
                onModelUpdated={handleModelUpdated} 
+               explodedParts={explodedParts}
+               setExplodedParts={setExplodedParts}
              />
           </ErrorBoundary>
           
@@ -1469,10 +2088,10 @@ const ModelViewer: React.FC<ModelViewerProps> = ({ url, filename, onColorsDetect
       {loadedModel && (
          <div style={{
            position: 'absolute',
-           bottom: '24px',
-           left: '24px',
+           top: '24px',
+           right: '24px',
            padding: '16px',
-           background: 'rgba(0, 0, 0, 0.75)',
+           background: 'rgba(15, 23, 42, 0.8)',
            borderRadius: '12px',
            border: '1px solid #444',
            backdropFilter: 'blur(12px)',
@@ -1481,8 +2100,34 @@ const ModelViewer: React.FC<ModelViewerProps> = ({ url, filename, onColorsDetect
            display: 'flex',
            flexDirection: 'column',
            gap: '12px',
-         }}>
+            maxHeight: 'calc(100% - 48px)',
+            overflowY: 'auto',
+          }}>
+            <div style={{ fontSize: '14px', fontWeight: 'bold', color: '#3b82f6', marginBottom: '4px' }}>🛠️ Tools & Analysis</div>
             <UVMapVisualizer model={loadedModel} uvVersion={uvVersion} />
+            
+            {isExploded && (
+              <button
+                onClick={handleSubSegment}
+                style={{
+                  padding: '10px 16px',
+                  borderRadius: '8px',
+                  border: 'none',
+                  cursor: 'pointer',
+                  fontWeight: 'bold',
+                  fontSize: '12px',
+                  letterSpacing: '0.5px',
+                  transition: 'all 0.2s ease',
+                  background: isSubSegmented 
+                    ? 'linear-gradient(135deg, #f43f5e, #e11d48)' 
+                    : 'linear-gradient(135deg, #f59e0b, #d97706)',
+                  color: '#fff',
+                  boxShadow: '0 4px 12px rgba(0,0,0,0.4)',
+                }}
+              >
+                {isSubSegmented ? '↩ Undo Sub-segment' : '📏 Sub-segment Parts'}
+              </button>
+            )}
             <button
               onClick={() => setIsFlattened(prev => !prev)}
               style={{
@@ -1523,6 +2168,47 @@ const ModelViewer: React.FC<ModelViewerProps> = ({ url, filename, onColorsDetect
             >
               {isDenoised ? '↩ Undo Denoise' : '🧹 Clean Noise'}
             </button>
+            <div style={{ 
+              display: 'flex', 
+              gap: '2px', 
+              background: 'rgba(15, 23, 42, 0.6)', 
+              padding: '4px', 
+              borderRadius: '10px',
+              border: '1px solid rgba(255,255,255,0.1)'
+            }}>
+              <button
+                onClick={() => setCappingMethod('earcut')}
+                style={{
+                  padding: '6px 12px',
+                  borderRadius: '6px',
+                  border: 'none',
+                  cursor: 'pointer',
+                  fontSize: '11px',
+                  fontWeight: 'bold',
+                  background: cappingMethod === 'earcut' ? '#0ea5e9' : 'transparent',
+                  color: cappingMethod === 'earcut' ? '#fff' : '#94a3b8',
+                  transition: 'all 0.2s'
+                }}
+              >
+                💎 Optimized
+              </button>
+              <button
+                onClick={() => setCappingMethod('fan')}
+                style={{
+                  padding: '6px 12px',
+                  borderRadius: '6px',
+                  border: 'none',
+                  cursor: 'pointer',
+                  fontSize: '11px',
+                  fontWeight: 'bold',
+                  background: cappingMethod === 'fan' ? '#0ea5e9' : 'transparent',
+                  color: cappingMethod === 'fan' ? '#fff' : '#94a3b8',
+                  transition: 'all 0.2s'
+                }}
+              >
+                🎯 Center Point
+              </button>
+            </div>
             <button
               onClick={() => setLightsOff(prev => !prev)}
               style={{
@@ -1601,6 +2287,7 @@ const ModelViewer: React.FC<ModelViewerProps> = ({ url, filename, onColorsDetect
                 setIsExploded(prev => {
                   const next = !prev;
                   if (next) setLightsOff(true); // Auto lights off when exploding
+                  if (!next) setIsAssembled(false); // Reset assembly when collapsing
                   return next;
                 });
               }}
@@ -1622,6 +2309,28 @@ const ModelViewer: React.FC<ModelViewerProps> = ({ url, filename, onColorsDetect
             >
               {isExploded ? '↩ Reassemble' : '💥 Explode by Color'}
             </button>
+            {isExploded && (
+              <button
+                onClick={() => setIsAssembled(prev => !prev)}
+                style={{
+                  padding: '10px 16px',
+                  borderRadius: '8px',
+                  border: 'none',
+                  cursor: 'pointer',
+                  fontWeight: 'bold',
+                  fontSize: '12px',
+                  letterSpacing: '0.5px',
+                  transition: 'all 0.2s ease',
+                  background: isAssembled 
+                    ? 'linear-gradient(135deg, #4f46e5, #3730a3)' 
+                    : 'linear-gradient(135deg, #0ea5e9, #2563eb)',
+                  color: '#fff',
+                  boxShadow: '0 4px 12px rgba(0,0,0,0.4)',
+                }}
+              >
+                {isAssembled ? '👐 Explode Out' : '🔍 Assemble Inside'}
+              </button>
+            )}
             <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
               <label style={{ fontSize: '11px', color: '#ccc', fontWeight: 'bold', letterSpacing: '0.5px' }}>
                 🏚️ Color Merge: {colorThreshold}
@@ -1661,6 +2370,26 @@ const ModelViewer: React.FC<ModelViewerProps> = ({ url, filename, onColorsDetect
             >
               🔍 Detect Colors
             </button>
+            {isExploded && (
+              <button
+                onClick={handleExportGLB}
+                style={{
+                  padding: '10px 16px',
+                  borderRadius: '8px',
+                  border: 'none',
+                  cursor: 'pointer',
+                  fontWeight: 'bold',
+                  fontSize: '12px',
+                  letterSpacing: '0.5px',
+                  transition: 'all 0.2s ease',
+                  background: 'linear-gradient(135deg, #10b981, #059669)',
+                  color: '#fff',
+                  boxShadow: '0 4px 12px rgba(0,0,0,0.4)',
+                }}
+              >
+                📥 Export GLB
+              </button>
+            )}
          </div>
       )}
     </div>
