@@ -1881,6 +1881,49 @@ const ModelViewer: React.FC<ModelViewerProps> = ({ url, filename, onColorsDetect
       { binary: true }
     );
   }, [explodedParts, filename]);
+  const handleExportGLBAssembled = useCallback(() => {
+  if (!explodedParts || explodedParts.length === 0) {
+    alert("Please explode the model first!");
+    return;
+  }
+
+  const exporter = new GLTFExporter();
+  const exportGroup = new THREE.Group();
+
+  explodedParts.forEach(part => {
+    const clone = part.clone(true); // deep clone geometry + material
+
+    // Reset position về gốc — giữ nguyên local geometry
+    clone.position.set(0, 0, 0);
+    clone.rotation.set(0, 0, 0);
+    clone.scale.set(1, 1, 1);
+
+    // Đặt tên theo màu để Unity phân biệt mesh
+    // Ví dụ: "Part_0_0" → giữ nguyên name từ partMesh.name
+    exportGroup.add(clone);
+  });
+
+  exporter.parse(
+    exportGroup,
+    (result) => {
+      const output = result instanceof ArrayBuffer
+        ? result
+        : JSON.stringify(result);
+      const blob = new Blob([output], { type: 'application/octet-stream' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `${filename.split('.')[0]}_assembled.glb`;
+      link.click();
+      URL.revokeObjectURL(url);
+    },
+    (error) => {
+      console.error("Export assembled error:", error);
+      alert("Failed to export assembled GLB.");
+    },
+    { binary: true }
+  );
+}, [explodedParts, filename]);
 
   const extractColors = useCallback((object: THREE.Object3D, threshold: number = 90) => {
     setLoadedModel(object);
@@ -2390,6 +2433,48 @@ const ModelViewer: React.FC<ModelViewerProps> = ({ url, filename, onColorsDetect
                 📥 Export GLB
               </button>
             )}
+            {isExploded && (
+  <>
+    <button
+      onClick={handleExportGLB}
+      style={{
+        padding: '10px 16px',
+        borderRadius: '8px',
+        border: 'none',
+        cursor: 'pointer',
+        fontWeight: 'bold',
+        fontSize: '12px',
+        letterSpacing: '0.5px',
+        transition: 'all 0.2s ease',
+        background: 'linear-gradient(135deg, #10b981, #059669)',
+        color: '#fff',
+        boxShadow: '0 4px 12px rgba(0,0,0,0.4)',
+      }}
+    >
+      📥 Export GLB (Exploded)
+    </button>
+
+    {/* NÚT MỚI */}
+    <button
+      onClick={handleExportGLBAssembled}
+      style={{
+        padding: '10px 16px',
+        borderRadius: '8px',
+        border: 'none',
+        cursor: 'pointer',
+        fontWeight: 'bold',
+        fontSize: '12px',
+        letterSpacing: '0.5px',
+        transition: 'all 0.2s ease',
+        background: 'linear-gradient(135deg, #8b5cf6, #6d28d9)',
+        color: '#fff',
+        boxShadow: '0 4px 12px rgba(0,0,0,0.4)',
+      }}
+    >
+      🧩 Export GLB (Assembled)
+    </button>
+  </>
+)}
          </div>
       )}
     </div>

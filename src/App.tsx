@@ -12,10 +12,10 @@ export type DetectedColor = {
 function App() {
   // AUTO LOAD FOR TESTING
   React.useEffect(() => {
-    fetch("/Cream.glb")
+    fetch("/dolphin.glb")
       .then(r => r.blob())
       .then(blob => {
-        const file = new File([blob], "Cream.glb");
+        const file = new File([blob], "dolphin.glb");
         const fileInput = document.querySelector("input[type=file]");
         if (fileInput) {
           const dataTransfer = new DataTransfer();
